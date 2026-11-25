@@ -1,6 +1,7 @@
 package jar;
 
 import java.time.Instant;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -18,13 +19,18 @@ public class AssessmentController {
             Set.of("APPROVED", "ESCALATED", "CLARIFICATION_REQUESTED");
 
     private final AssessmentRepository repo;
-    private final AppLinkSmsService sms;
+private final AppLinkSmsService sms;
+private final TariffCalculationService tariffService;
 
-    public AssessmentController(AssessmentRepository repo, AppLinkSmsService sms) {
-        this.repo = repo;
-        this.sms = sms;
-    }
+   public AssessmentController(
+        AssessmentRepository repo,
+        AppLinkSmsService sms,
+        TariffCalculationService tariffService) {
 
+    this.repo = repo;
+    this.sms = sms;
+    this.tariffService = tariffService;
+}
     public record CreateRequest(String productName, String hsCode, Double invoiceValue,
                                 Double assessedDuty, String importerPhone) {}
     public record ExplainRequest(String explanation) {}
@@ -52,15 +58,42 @@ public class AssessmentController {
         a.invoiceValue = r.invoiceValue();
         a.assessedDuty = r.assessedDuty();
         a.importerPhone = r.importerPhone() == null ? "" : r.importerPhone().trim();
-        a.sampleRate = SampleTariff.rateFor(a.hsCode);
-        a.estimatedDuty = round2(a.invoiceValue * a.sampleRate);
+        TariffCalculationService.CalculationResult result;
+
+try {
+    result = tariffService.calculate(
+        a.hsCode,
+        BigDecimal.valueOf(a.invoiceValue)
+    );
+} catch (IllegalArgumentException e) {
+    return err(HttpStatus.BAD_REQUEST, e.getMessage());
+}
+
+if (!"BASELINE_ESTIMATE".equals(result.calculationStatus())) {
+    return err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        "Special tariff conditions apply. Manual review required."
+    );
+}
+
+a.sampleRate = result.totalTaxIncidence()
+    .movePointLeft(2)
+    .doubleValue();
+
+a.estimatedDuty = result.estimatedDuty().doubleValue();
         a.difference = round2(a.assessedDuty - a.estimatedDuty);
         boolean flagged = a.estimatedDuty == 0
                 ? a.difference != 0
                 : Math.abs(a.difference) > 0.10 * a.estimatedDuty;
         a.status = flagged ? "FLAGGED" : "MATCHED";
         a.createdAt = Instant.now().toString();
-        a.log("SUBMITTED", "Estimated with SAMPLE rate " + (int) (a.sampleRate * 100) + "%. Status: " + a.status);
+     a.log("SUBMITTED",
+    "Baseline tariff estimate using TTI "
+    + result.totalTaxIncidence().stripTrailingZeros().toPlainString()
+    + "%. Fiscal year: " + result.fiscalYear()
+    + ". Source page: " + result.sourcePage()
+    + ". Invoice value used as provisional assessable value."
+    + " Status: " + a.status);
         return ResponseEntity.ok(repo.save(a));
     }
 

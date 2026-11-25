@@ -31,3 +31,10 @@ build/
 
 ### VS Code ###
 .vscode/
+# Local database files
+/backend/data/
+/data/
+*.mv.db
+*.trace.db
+# Local startup log
+/startup-log.txt
