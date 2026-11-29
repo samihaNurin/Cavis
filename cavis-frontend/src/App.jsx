@@ -1,19 +1,30 @@
 import { useCallback, useEffect, useState } from "react";
 import "./App.css";
 
-const API = "http://localhost:8080/api/assessments";
+// Backend address: set VITE_API_BASE_URL at build time for the deployed site.
+// Falls back to the local backend for development.
+const BASE = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8080").replace(/\/+$/, "");
+const API = `${BASE}/api/assessments`;
+const TIMEOUT_MS = 30000; // a free-tier host can take a while to wake up
 const EMPTY = { productName: "", hsCode: "", invoiceValue: "", assessedDuty: "", importerPhone: "" };
 const FRIENDLY = "We couldn't reach the server right now. Please try again in a moment.";
+const isNetworkError = (e) => e instanceof TypeError || e?.name === "AbortError";
 
 const money = (n) =>
   "BDT " + Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const label = (s) => s.replaceAll("_", " ").toLowerCase();
 
-async function call(url, options) {
-  const res = await fetch(url, options);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status}).`);
-  return data;
+async function call(url, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || data.message || `Request failed (${res.status}).`);
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 const postJson = (url, body) =>
   call(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -26,6 +37,11 @@ function CaseSummary({ c }) {
     <>
       <strong>#{c.id} {c.productName}</strong> (HS {c.hsCode}) - {label(c.status)}
       <div>Invoice {money(c.invoiceValue)} | Estimated duty {money(c.estimatedDuty)} (sample rate {Math.round(c.sampleRate * 100)}%) | Assessed {money(c.assessedDuty)} | Difference {money(c.difference)}</div>
+      {c.officerExplanation && <div><strong>Officer explanation:</strong> {c.officerExplanation}</div>}
+      {c.supervisorDecision && (
+        <div><strong>Supervisor decision:</strong> {label(c.supervisorDecision)}{c.supervisorNote ? ` - ${c.supervisorNote}` : ""}</div>
+      )}
+      {c.smsStatus && <div>SMS status: {c.smsStatus}</div>}
       <details>
         <summary>Case history</summary>
         <pre style={{ whiteSpace: "pre-wrap" }}>{c.history}</pre>
@@ -42,14 +58,21 @@ function App() {
   const [notes, setNotes] = useState({});
   const [notice, setNotice] = useState({ text: "", error: false });
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
 
   const pages = ["Dashboard", "New Assessment", "Customs Officer", "Supervisory Authority"];
 
   const loadCases = useCallback(async () => {
     try {
-      setCases(await call(API));
+      const data = await call(API);
+      setCases(Array.isArray(data) ? data : []);
+      setLoadError(false);
     } catch (e) {
       console.error("Load failed:", e);
+      setLoadError(true);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -65,7 +88,7 @@ function App() {
       await loadCases();
     } catch (e) {
       console.error("Action failed:", e);
-      show(e instanceof TypeError ? FRIENDLY : e.message, true);
+      show(isNetworkError(e) ? FRIENDLY : e.message, true);
     } finally {
       setBusy(false);
     }
@@ -138,6 +161,13 @@ function App() {
 
         {notice.text && <p style={{ color: notice.error ? "crimson" : "green" }}>{notice.text}</p>}
 
+        {loadError && (
+          <p style={{ color: "crimson" }}>
+            We couldn't load the cases. Check your connection, then{" "}
+            <button onClick={() => { setLoading(true); loadCases(); }}>try again</button>.
+          </p>
+        )}
+
         {page === "Dashboard" && (
           <section>
             <h3>Welcome to CAVIS</h3>
@@ -147,7 +177,10 @@ function App() {
               <div className="card"><h3>{flagged}</h3>Flagged Cases</div>
               <div className="card"><h3>{resolved}</h3>Resolved Cases</div>
             </div>
-            {cases.length === 0 && <p>No assessments yet. Open New Assessment to create the first one.</p>}
+            {loading && <p>Loading cases...</p>}
+            {!loading && !loadError && cases.length === 0 && (
+              <p>No assessments yet. Open New Assessment to create the first one.</p>
+            )}
             {cases.map((c) => <div key={c.id} style={box}><CaseSummary c={c} /></div>)}
           </section>
         )}
